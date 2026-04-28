@@ -1,0 +1,6 @@
+flask>=2.0.0
+flask-cors>=3.0.0
+sqlalchemy>=1.4.0
+qrcode>=7.0
+pillow>=8.0.0
+apscheduler>=3.7.0
