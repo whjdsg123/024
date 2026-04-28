@@ -36,6 +36,8 @@ class PlagiarismChecker:
 
 class AchievementService:
     PLAGIARISM_THRESHOLD = 70.0
+    HIGH_RISK_THRESHOLD = 85.0
+    AUTO_BLOCK_THRESHOLD = 90.0
 
     def __init__(self, db_session: Session):
         self.db = db_session
@@ -75,7 +77,8 @@ class AchievementService:
     def submit_achievement(
         self,
         achievement_id: int,
-        submitter_id: int = None
+        submitter_id: int = None,
+        force_submit: bool = False
     ) -> JudicialAchievement:
         achievement = self.get_achievement_by_id(achievement_id)
         if not achievement:
@@ -86,10 +89,86 @@ class AchievementService:
         
         check_result = self.check_plagiarism(achievement_id)
         
+        max_similarity = check_result['max_similarity']
+        is_plagiarized = check_result['is_plagiarized']
+        
+        if max_similarity >= self.AUTO_BLOCK_THRESHOLD and not force_submit:
+            most_similar = check_result.get('most_similar_id')
+            raise ValueError(
+                f"提交被拦截：检测到高度重复内容 (相似度 {max_similarity:.1f}%)。"
+                f"请修改内容后重新提交，或联系审管办进行特殊审批。"
+                f"相似成果ID: {most_similar}"
+            )
+        
+        if max_similarity >= self.HIGH_RISK_THRESHOLD and not force_submit:
+            pass
+        
+        achievement.status = AchievementStatus.SUBMITTED
+        achievement.plagiarism_score = max_similarity
+        achievement.is_plagiarized = is_plagiarized
+        achievement.plagiarism_check_date = datetime.utcnow()
+        
+        return achievement
+
+    def can_submit_with_high_similarity(
+        self,
+        achievement_id: int,
+        reviewer_id: int
+    ) -> Dict[str, Any]:
+        achievement = self.get_achievement_by_id(achievement_id)
+        if not achievement:
+            raise ValueError(f"司法成果不存在: {achievement_id}")
+        
+        reviewer = self.db.query(User).filter(User.id == reviewer_id).first()
+        if not reviewer:
+            raise ValueError(f"审核人不存在: {reviewer_id}")
+        
+        if reviewer.role not in ["审管办", "管理员"]:
+            raise ValueError("只有审管办或管理员可以审批高重复成果的提交")
+        
+        check_result = self.check_plagiarism(achievement_id)
+        
+        return {
+            "achievement_id": achievement_id,
+            "title": achievement.title,
+            "plagiarism_score": check_result['max_similarity'],
+            "is_plagiarized": check_result['is_plagiarized'],
+            "similar_achievements": check_result.get('all_similarities', [])[:5],
+            "can_force_submit": True,
+            "reviewer_name": reviewer.name
+        }
+
+    def force_submit_achievement(
+        self,
+        achievement_id: int,
+        reviewer_id: int,
+        approval_reason: str
+    ) -> JudicialAchievement:
+        achievement = self.get_achievement_by_id(achievement_id)
+        if not achievement:
+            raise ValueError(f"司法成果不存在: {achievement_id}")
+        
+        reviewer = self.db.query(User).filter(User.id == reviewer_id).first()
+        if not reviewer:
+            raise ValueError(f"审核人不存在: {reviewer_id}")
+        
+        if reviewer.role not in ["审管办", "管理员"]:
+            raise ValueError("只有审管办或管理员可以强制提交高重复成果")
+        
+        check_result = self.check_plagiarism(achievement_id)
+        
+        if check_result['max_similarity'] < self.HIGH_RISK_THRESHOLD:
+            raise ValueError("该成果相似度不高，无需强制提交，请正常提交")
+        
         achievement.status = AchievementStatus.SUBMITTED
         achievement.plagiarism_score = check_result['max_similarity']
         achievement.is_plagiarized = check_result['is_plagiarized']
         achievement.plagiarism_check_date = datetime.utcnow()
+        
+        if achievement.review_comments:
+            achievement.review_comments = f"{achievement.review_comments}\n[强制提交审批: {reviewer.name} - {approval_reason}]"
+        else:
+            achievement.review_comments = f"[强制提交审批: {reviewer.name} - {approval_reason}]"
         
         return achievement
 

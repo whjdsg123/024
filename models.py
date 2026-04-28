@@ -75,6 +75,29 @@ class TodoStatus(Enum):
     EXPIRED = "expired"
 
 
+class RefundStatus(Enum):
+    DRAFT = "draft"
+    SUBMITTED = "submitted"
+    REVIEWING = "reviewing"
+    APPROVED = "approved"
+    REJECTED = "rejected"
+    EXECUTED = "executed"
+
+
+class RefundType(Enum):
+    PARTIAL = "partial"
+    FULL = "full"
+    OVERPAYMENT = "overpayment"
+
+
+class QRValidationStatus(Enum):
+    VALID = "valid"
+    INVALID = "invalid"
+    EXPIRED = "expired"
+    ALREADY_USED = "already_used"
+    WRONG_ROOM = "wrong_room"
+
+
 class User(Base):
     __tablename__ = "users"
     
@@ -160,11 +183,22 @@ class CaseDocument(Base):
     title = Column(String(200), nullable=False)
     file_path = Column(String(500), nullable=False)
     file_size = Column(Integer)
+    file_hash = Column(String(128))
     uploaded_by = Column(Integer, ForeignKey("users.id"))
     is_archived = Column(Boolean, default=False)
+    
+    latest_version_number = Column(Integer, default=1)
+    latest_version_id = Column(Integer, ForeignKey("document_versions.id"))
+    
+    preview_path = Column(String(500))
+    preview_generated = Column(Boolean, default=False)
+    
     created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
     
     case = relationship("Case", back_populates="documents")
+    versions = relationship("DocumentVersion", back_populates="document", cascade="all, delete-orphan")
+    latest_version = relationship("DocumentVersion", foreign_keys=[latest_version_id], post_update=True)
 
 
 class CourtFee(Base):
@@ -191,6 +225,7 @@ class CourtFee(Base):
     case = relationship("Case", back_populates="fees")
     payer = relationship("User", back_populates="fees_paid")
     history = relationship("FeeHistory", back_populates="fee", cascade="all, delete-orphan")
+    refund_requests = relationship("RefundRequest", back_populates="fee")
 
 
 class FeeHistory(Base):
@@ -339,6 +374,95 @@ class NotificationTemplate(Base):
     is_active = Column(Boolean, default=True)
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class RefundRequest(Base):
+    __tablename__ = "refund_requests"
+    
+    id = Column(Integer, primary_key=True)
+    fee_id = Column(Integer, ForeignKey("court_fees.id"), nullable=False)
+    case_id = Column(Integer, ForeignKey("cases.id"), nullable=False)
+    
+    refund_type = Column(SQLEnum(RefundType), nullable=False)
+    requested_amount = Column(Float, default=0)
+    approved_amount = Column(Float, default=0)
+    
+    request_reason = Column(Text)
+    supporting_documents = Column(Text)
+    
+    status = Column(SQLEnum(RefundStatus), default=RefundStatus.DRAFT)
+    
+    requester_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    reviewer_id = Column(Integer, ForeignKey("users.id"))
+    executor_id = Column(Integer, ForeignKey("users.id"))
+    
+    review_comments = Column(Text)
+    execute_comments = Column(Text)
+    
+    submitted_at = Column(DateTime)
+    reviewed_at = Column(DateTime)
+    executed_at = Column(DateTime)
+    
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    
+    fee = relationship("CourtFee", back_populates="refund_requests")
+    case = relationship("Case")
+    requester = relationship("User", foreign_keys=[requester_id])
+    reviewer = relationship("User", foreign_keys=[reviewer_id])
+    executor = relationship("User", foreign_keys=[executor_id])
+
+
+class DocumentVersion(Base):
+    __tablename__ = "document_versions"
+    
+    id = Column(Integer, primary_key=True)
+    document_id = Column(Integer, ForeignKey("case_documents.id"), nullable=False)
+    
+    version_number = Column(Integer, default=1)
+    version_name = Column(String(100))
+    
+    file_path = Column(String(500), nullable=False)
+    file_size = Column(Integer)
+    file_hash = Column(String(128))
+    
+    change_description = Column(Text)
+    
+    parent_version_id = Column(Integer, ForeignKey("document_versions.id"))
+    
+    uploaded_by = Column(Integer, ForeignKey("users.id"))
+    is_latest = Column(Boolean, default=True)
+    
+    preview_path = Column(String(500))
+    preview_generated = Column(Boolean, default=False)
+    
+    created_at = Column(DateTime, default=datetime.utcnow)
+    
+    document = relationship("CaseDocument", back_populates="versions")
+    parent_version = relationship("DocumentVersion", remote_side=[id], backref="child_versions")
+
+
+class QRValidationLog(Base):
+    __tablename__ = "qr_validation_logs"
+    
+    id = Column(Integer, primary_key=True)
+    reservation_id = Column(Integer, ForeignKey("room_reservations.id"))
+    user_id = Column(Integer, ForeignKey("users.id"))
+    
+    qr_data = Column(String(500), nullable=False)
+    validation_status = Column(SQLEnum(QRValidationStatus), nullable=False)
+    
+    room_id = Column(Integer, ForeignKey("rooms.id"))
+    scan_time = Column(DateTime, default=datetime.utcnow)
+    
+    ip_address = Column(String(50))
+    device_info = Column(String(200))
+    
+    error_message = Column(Text)
+    
+    reservation = relationship("RoomReservation")
+    user = relationship("User")
+    room = relationship("Room")
 
 
 def init_db():

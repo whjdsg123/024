@@ -6,10 +6,11 @@ import uuid
 import qrcode
 import io
 import base64
+import re
 
 from models import (
     Room, RoomType, RoomReservation, ReservationStatus,
-    Case, User
+    Case, User, QRValidationLog, QRValidationStatus
 )
 
 
@@ -457,3 +458,317 @@ class ReservationService:
             allowed_roles = ["法官", "书记员", "法官助理", "审管办"]
             if user.role not in allowed_roles:
                 raise ValueError(f"您没有权限预约科技法庭。需要角色: {allowed_roles}")
+
+    QR_CHECKIN_BEFORE_MINUTES = 30
+    QR_CHECKIN_AFTER_MINUTES = 15
+    QR_VALID_HOURS_AFTER_START = 4
+
+    def parse_qr_data(self, qr_data: str) -> Optional[Dict[str, Any]]:
+        pattern = r"^reservation:([^:]+):(\d+):(\d+):(.+)$"
+        match = re.match(pattern, qr_data)
+        
+        if match:
+            return {
+                "uuid": match.group(1),
+                "room_id": int(match.group(2)),
+                "user_id": int(match.group(3)),
+                "start_time_str": match.group(4)
+            }
+        
+        return None
+
+    def validate_qr_code(
+        self,
+        qr_data: str,
+        room_id: int = None,
+        user_id: int = None,
+        ip_address: str = None,
+        device_info: str = None
+    ) -> Dict[str, Any]:
+        parsed = self.parse_qr_data(qr_data)
+        
+        if not parsed:
+            self._log_validation(
+                qr_data=qr_data,
+                status=QRValidationStatus.INVALID,
+                room_id=room_id,
+                user_id=user_id,
+                ip_address=ip_address,
+                device_info=device_info,
+                error_message="二维码格式无效"
+            )
+            return {
+                "valid": False,
+                "status": QRValidationStatus.INVALID.value,
+                "message": "二维码格式无效",
+                "reservation_id": None
+            }
+        
+        parsed_room_id = parsed["room_id"]
+        parsed_user_id = parsed["user_id"]
+        start_time_str = parsed["start_time_str"]
+        
+        try:
+            start_time = datetime.fromisoformat(start_time_str)
+        except ValueError:
+            self._log_validation(
+                qr_data=qr_data,
+                status=QRValidationStatus.INVALID,
+                room_id=room_id,
+                user_id=user_id,
+                ip_address=ip_address,
+                device_info=device_info,
+                error_message=f"无法解析时间: {start_time_str}"
+            )
+            return {
+                "valid": False,
+                "status": QRValidationStatus.INVALID.value,
+                "message": "二维码时间格式无效",
+                "reservation_id": None
+            }
+        
+        if room_id is not None and parsed_room_id != room_id:
+            self._log_validation(
+                qr_data=qr_data,
+                status=QRValidationStatus.WRONG_ROOM,
+                room_id=room_id,
+                user_id=user_id,
+                ip_address=ip_address,
+                device_info=device_info,
+                error_message=f"二维码房间ID {parsed_room_id} 与当前房间 {room_id} 不匹配"
+            )
+            return {
+                "valid": False,
+                "status": QRValidationStatus.WRONG_ROOM.value,
+                "message": "该二维码不属于当前房间",
+                "expected_room_id": room_id,
+                "qr_room_id": parsed_room_id,
+                "reservation_id": None
+            }
+        
+        reservation = self.db.query(RoomReservation).filter(
+            and_(
+                RoomReservation.room_id == parsed_room_id,
+                RoomReservation.user_id == parsed_user_id,
+                RoomReservation.start_time == start_time
+            )
+        ).first()
+        
+        if not reservation:
+            self._log_validation(
+                qr_data=qr_data,
+                status=QRValidationStatus.INVALID,
+                room_id=parsed_room_id,
+                user_id=parsed_user_id,
+                ip_address=ip_address,
+                device_info=device_info,
+                error_message=f"未找到对应的预约记录"
+            )
+            return {
+                "valid": False,
+                "status": QRValidationStatus.INVALID.value,
+                "message": "未找到对应的预约记录",
+                "reservation_id": None
+            }
+        
+        validation_status, error_message = self._check_reservation_validity(
+            reservation,
+            parsed_room_id,
+            parsed_user_id
+        )
+        
+        if validation_status != QRValidationStatus.VALID:
+            self._log_validation(
+                qr_data=qr_data,
+                status=validation_status,
+                reservation_id=reservation.id,
+                room_id=parsed_room_id,
+                user_id=parsed_user_id,
+                ip_address=ip_address,
+                device_info=device_info,
+                error_message=error_message
+            )
+            return {
+                "valid": False,
+                "status": validation_status.value,
+                "message": error_message,
+                "reservation_id": reservation.id,
+                "reservation_status": reservation.status.value,
+                "current_time": datetime.now().isoformat(),
+                "checkin_window_start": (reservation.start_time - timedelta(minutes=self.QR_CHECKIN_BEFORE_MINUTES)).isoformat(),
+                "checkin_window_end": (reservation.start_time + timedelta(minutes=self.QR_CHECKIN_AFTER_MINUTES)).isoformat()
+            }
+        
+        self._log_validation(
+            qr_data=qr_data,
+            status=QRValidationStatus.VALID,
+            reservation_id=reservation.id,
+            room_id=parsed_room_id,
+            user_id=parsed_user_id,
+            ip_address=ip_address,
+            device_info=device_info
+        )
+        
+        return {
+            "valid": True,
+            "status": QRValidationStatus.VALID.value,
+            "message": "二维码验证通过",
+            "reservation_id": reservation.id,
+            "room_id": reservation.room_id,
+            "user_id": reservation.user_id,
+            "case_id": reservation.case_id,
+            "purpose": reservation.purpose,
+            "start_time": reservation.start_time.isoformat(),
+            "end_time": reservation.end_time.isoformat(),
+            "current_time": datetime.now().isoformat(),
+            "checkin_window_start": (reservation.start_time - timedelta(minutes=self.QR_CHECKIN_BEFORE_MINUTES)).isoformat(),
+            "checkin_window_end": (reservation.start_time + timedelta(minutes=self.QR_CHECKIN_AFTER_MINUTES)).isoformat()
+        }
+
+    def _check_reservation_validity(
+        self,
+        reservation: RoomReservation,
+        expected_room_id: int,
+        expected_user_id: int
+    ) -> Tuple[QRValidationStatus, str]:
+        if reservation.room_id != expected_room_id:
+            return QRValidationStatus.WRONG_ROOM, "房间ID不匹配"
+        
+        if reservation.status == ReservationStatus.IN_USE:
+            return QRValidationStatus.ALREADY_USED, "该预约已签到，正在使用中"
+        
+        if reservation.status == ReservationStatus.COMPLETED:
+            return QRValidationStatus.ALREADY_USED, "该预约已完成"
+        
+        if reservation.status == ReservationStatus.CANCELLED:
+            return QRValidationStatus.INVALID, "该预约已取消"
+        
+        if reservation.status not in [ReservationStatus.CONFIRMED, ReservationStatus.PENDING]:
+            return QRValidationStatus.INVALID, f"预约状态无效: {reservation.status.value}"
+        
+        now = datetime.now()
+        checkin_start = reservation.start_time - timedelta(minutes=self.QR_CHECKIN_BEFORE_MINUTES)
+        checkin_end = reservation.start_time + timedelta(minutes=self.QR_CHECKIN_AFTER_MINUTES)
+        
+        if now < checkin_start:
+            minutes_to_start = int((checkin_start - now).total_seconds() / 60)
+            return QRValidationStatus.EXPIRED, f"签到尚未开始，还需等待 {minutes_to_start} 分钟"
+        
+        if now > checkin_end:
+            return QRValidationStatus.EXPIRED, "签到时间已过，请联系管理员"
+        
+        return QRValidationStatus.VALID, ""
+
+    def _log_validation(
+        self,
+        qr_data: str,
+        status: QRValidationStatus,
+        reservation_id: int = None,
+        room_id: int = None,
+        user_id: int = None,
+        ip_address: str = None,
+        device_info: str = None,
+        error_message: str = None
+    ) -> QRValidationLog:
+        log = QRValidationLog(
+            reservation_id=reservation_id,
+            user_id=user_id,
+            qr_data=qr_data[:200] if len(qr_data) > 200 else qr_data,
+            validation_status=status,
+            room_id=room_id,
+            ip_address=ip_address,
+            device_info=device_info,
+            error_message=error_message
+        )
+        self.db.add(log)
+        self.db.flush()
+        return log
+
+    def check_in_with_qr(
+        self,
+        qr_data: str,
+        room_id: int = None,
+        user_id: int = None,
+        ip_address: str = None,
+        device_info: str = None
+    ) -> Dict[str, Any]:
+        validation_result = self.validate_qr_code(
+            qr_data=qr_data,
+            room_id=room_id,
+            user_id=user_id,
+            ip_address=ip_address,
+            device_info=device_info
+        )
+        
+        if not validation_result["valid"]:
+            return validation_result
+        
+        reservation_id = validation_result["reservation_id"]
+        
+        try:
+            reservation = self.check_in(
+                reservation_id=reservation_id
+            )
+            
+            return {
+                "valid": True,
+                "status": "success",
+                "message": "签到成功",
+                "reservation_id": reservation.id,
+                "room_id": reservation.room_id,
+                "check_in_time": reservation.check_in_time.isoformat() if reservation.check_in_time else None,
+                "status": reservation.status.value
+            }
+            
+        except ValueError as e:
+            return {
+                "valid": False,
+                "status": "error",
+                "message": str(e),
+                "reservation_id": reservation_id
+            }
+
+    def get_qr_validation_logs(
+        self,
+        reservation_id: int = None,
+        user_id: int = None,
+        room_id: int = None,
+        status: QRValidationStatus = None,
+        start_time: datetime = None,
+        end_time: datetime = None,
+        page: int = 1,
+        page_size: int = 20
+    ) -> Dict[str, Any]:
+        query = self.db.query(QRValidationLog)
+        
+        if reservation_id:
+            query = query.filter(QRValidationLog.reservation_id == reservation_id)
+        
+        if user_id:
+            query = query.filter(QRValidationLog.user_id == user_id)
+        
+        if room_id:
+            query = query.filter(QRValidationLog.room_id == room_id)
+        
+        if status:
+            query = query.filter(QRValidationLog.validation_status == status)
+        
+        if start_time:
+            query = query.filter(QRValidationLog.scan_time >= start_time)
+        
+        if end_time:
+            query = query.filter(QRValidationLog.scan_time <= end_time)
+        
+        total = query.count()
+        
+        logs = query.order_by(QRValidationLog.scan_time.desc()).offset(
+            (page - 1) * page_size
+        ).limit(page_size).all()
+        
+        return {
+            "logs": logs,
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "total_pages": (total + page_size - 1) // page_size
+        }
